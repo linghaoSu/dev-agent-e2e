@@ -1,0 +1,57 @@
+name: Publish rehearsal UI
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      IMAGE: ghcr.io/linghaosu/dev-agent-e2e
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5
+        with:
+          go-version-file: target/go.mod
+          cache: false
+      - run: npm ci --ignore-scripts
+      - run: npm run target:test
+      - run: npm run target:build
+      - name: Compile the static server
+        working-directory: target
+        env:
+          CGO_ENABLED: '0'
+        run: go build -trimpath -ldflags="-s -w" -o serve .
+      - name: Verify both application routes in the image
+        run: |
+          docker build --platform linux/amd64 --tag "$IMAGE:$GITHUB_SHA" target
+          id="$(docker run -d --rm --publish 127.0.0.1::8080 "$IMAGE:$GITHUB_SHA")"
+          trap 'docker stop "$id" >/dev/null || true' EXIT
+          address="$(docker port "$id" 8080/tcp)"
+          for path in / /details; do
+            curl --fail --silent --show-error --retry 5 --retry-connrefused "http://$address$path" | grep -F 'id="app"'
+          done
+      - name: Publish the exact target image
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+          DOCKER_CONFIG: ${{ runner.temp }}/rehearsal-docker-config
+        run: |
+          mkdir -m 700 "$DOCKER_CONFIG"
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io >/dev/null 2>&1 || true' EXIT
+          docker push "$IMAGE:$GITHUB_SHA"
+          published="$(docker image inspect --format '{{index .RepoDigests 0}}' "$IMAGE:$GITHUB_SHA")"
+          digest="${published##*@}"
+          [[ "$published" == "$IMAGE@$digest" && "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          printf 'Rehearsal UI: `%s@%s`\n' "$IMAGE" "$digest" >> "$GITHUB_STEP_SUMMARY"

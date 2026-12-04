@@ -1,0 +1,24 @@
+{
+  "name": "dev-agent-e2e",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc -p tests/e2e/tsconfig.json",
+    "fixture:bundle": "node scripts/e2e-bundle-fake-codex.mjs",
+    "test:e2e": "vitest run --config tests/e2e/vitest.config.ts",
+    "target:build": "vite build --config target/vite.config.ts",
+    "target:test": "vitest run --config target/vite.config.ts"
+  },
+  "dependencies": {
+    "vue": "3.5.17",
+    "vue-router": "4.5.1"
+  },
+  "devDependencies": {
+    "@types/node": "22.15.30",
+    "@vitejs/plugin-vue": "5.2.4",
+    "typescript": "5.9.3",
+    "vite": "5.4.19",
+    "vitest": "2.1.9"
+  }
+}

@@ -1,0 +1,69 @@
+name: Verify E2E artifacts
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Dev Agent release tag for the image smoke check"
+        type: string
+        required: false
+      source_sha:
+        description: "Exact source commit named in the release image manifest"
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  fixture:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+      - run: npm ci --ignore-scripts
+      - run: npm run typecheck
+      - run: npm run fixture:bundle
+      - run: npm run target:test
+      - run: npm run target:build
+
+  registry:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: python3 scripts/registry.py probe
+
+  release-images:
+    if: github.event_name == 'workflow_dispatch' && (inputs.release_tag != '' || inputs.source_sha != '')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Resolve exact release images
+        id: release
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+        run: python3 scripts/registry.py release
+      - name: Check published images and run database migrations
+        env:
+          SOURCE_SHA: ${{ steps.release.outputs.source_sha }}
+          SERVER_IMAGE: ${{ steps.release.outputs.server_image }}
+          WEB_IMAGE: ${{ steps.release.outputs.web_image }}
+          RUNNER_IMAGE: ${{ steps.release.outputs.runner_image }}
+          POSTGRES_IMAGE: ${{ steps.release.outputs.postgres_image }}
+        run: bash scripts/smoke-images.sh

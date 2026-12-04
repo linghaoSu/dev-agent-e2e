@@ -1,0 +1,7 @@
+node_modules/
+.env
+.env.*
+e2e.env.*
+tests/e2e/fixtures/fake-agent/fake-codex-bundled
+target/dist/
+target/serve

@@ -1,0 +1,43 @@
+#!/usr/bin/env node
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { IMPLEMENTATION_CONTENT, IMPLEMENTATION_FILE, REVIEW_COMMENT, REVIEW_NO_ISSUES_MARKER, reviewPlan, reviewView } from "./scenarios.mjs";
+
+const args = process.argv.slice(2);
+if (args[0] === "login" && args[1] === "status") {
+  console.log("Synthetic agent is available.");
+} else {
+  const workdirFlag = args.indexOf("-C");
+  const workspace = workdirFlag >= 0 ? args[workdirFlag + 1] : undefined;
+  const wanted = readFileSync(0, "utf8").toLowerCase();
+  const jsonBlock = value => `\`\`\`json\n${JSON.stringify(value)}\n\`\`\``;
+  const readFixture = name => workspace
+    ? JSON.parse(readFileSync(join(workspace, ".ci-agent/review-view", name), "utf8"))
+    : undefined;
+
+  let answer = "Completed the synthetic task.";
+  if (wanted.includes("review view plan contract:")) {
+    const manifest = readFixture("plan-manifest.json");
+    if (manifest) answer = JSON.stringify(reviewPlan(manifest));
+  } else if (wanted.includes("review view result contract:")) {
+    const manifest = readFixture("diff-manifest.json");
+    if (manifest) answer = JSON.stringify(reviewView(manifest));
+  } else if (wanted.includes(REVIEW_NO_ISSUES_MARKER)) {
+    answer = jsonBlock({ changeSummary: "示例已核对。", comments: [] });
+  } else if (wanted.includes("use one of these review output modes:")) {
+    answer = jsonBlock({ changeSummary: "核对新增的示例说明。", comments: [REVIEW_COMMENT] });
+  } else if (wanted.includes("approved")) {
+    if (workspace) writeFileSync(join(workspace, IMPLEMENTATION_FILE), IMPLEMENTATION_CONTENT);
+    answer = "Implemented the synthetic verification result.";
+  } else if (wanted.includes("implementation plan")) {
+    const plan = { schema_version: "verification-plan-v1", status: "planned", issue_ref: "fixture#1",
+      tasks: [{ id: "T1", title: "Write the verification result" }] };
+    answer = `# Issue Plan: verification result\n\n${jsonBlock(plan)}`;
+  }
+
+  for (const event of [
+    { type: "thread.started", thread_id: "synthetic-verification" },
+    { type: "item.completed", item: { type: "assistant_message", text: answer } },
+    { type: "thread.completed", thread_id: "synthetic-verification" },
+  ]) console.log(JSON.stringify(event));
+}
