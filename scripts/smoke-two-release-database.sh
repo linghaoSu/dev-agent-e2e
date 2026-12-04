@@ -54,6 +54,21 @@ snapshot_migrations() {
   sql -c 'SELECT migration_name || chr(9) || checksum FROM "_prisma_migrations" ORDER BY migration_name'
 }
 
+startup_category() {
+  local name=$1 log="$scratch/startup.log"
+  docker logs --tail 100 "$name" > "$log" 2>&1
+  # Only allowlisted classifications leave the hosted job.
+  if grep -Eq 'spawn git ENOENT|git: (not found|command not found)' "$log"; then printf 'git-unavailable'
+  elif grep -Eq 'ERR_MODULE_NOT_FOUND|Cannot find module|Cannot find package' "$log"; then printf 'module-unavailable'
+  elif grep -Eq 'GITLAB_USER_TOKEN_ENCRYPTION_KEY.*(required|must|invalid)' "$log"; then printf 'encryption-key'
+  elif grep -Eq '(OAuth is required|OAuth must|GITLAB_OAUTH_CLIENT_ID.*required)' "$log"; then printf 'oauth-required'
+  elif grep -Eq 'P1000|P1001|PrismaClientInitializationError' "$log"; then printf 'database-startup'
+  elif grep -Eq 'ECONNREFUSED|EAI_AGAIN|ENETUNREACH' "$log"; then printf 'startup-network'
+  elif grep -Eq 'EACCES|EPERM' "$log" ; then printf 'startup-permission'
+  else printf 'unclassified'
+  fi
+}
+
 run_server() {
   local role=$1 server=$2 runner=$3 name="$scope-$1" health=false
   # Successful HTTP checks run here via the server's own loopback. There is no
@@ -71,7 +86,7 @@ run_server() {
   done
   if [[ "$health" != true ]]; then
     docker inspect --format 'Server container state={{.State.Status}} exit={{.State.ExitCode}}' "$name" >&2
-    printf 'Server did not become ready at phase %s\n' "$role" >&2
+    printf 'Server did not become ready at phase %s category=%s\n' "$role" "$(startup_category "$name")" >&2
     return 1
   fi
   docker exec "$name" node -e '
