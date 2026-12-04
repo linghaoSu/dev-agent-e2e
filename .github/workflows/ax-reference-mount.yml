@@ -21,7 +21,7 @@ jobs:
       SUBSTRATE_REVISION: 944abe3278b895ccbf5d45555a49dd0f2f6ceae7
       SUBSTRATE_ARCHIVE_SHA256: e00705eb7276df62d883524421c7c22e2efc387e87c4748718a4c167afb8be33
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b14
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
       - name: Prepare pinned fixture
@@ -52,7 +52,8 @@ jobs:
           set -o pipefail
           receipt="$RUNNER_TEMP/ax-reference-receipt"
           hack/run-readonly-reference-kind.sh 2>&1 | tee "$receipt/test.log"
-          grep -E '^--- PASS: TestDurableReferenceReadOnly( |$)' "$receipt/test.log"
+          LC_ALL=C sed -E $'s/\033[[][0-9;]*[[:alpha:]]//g' "$receipt/test.log" > "$receipt/test-plain.log"
+          grep -E '^--- PASS: TestDurableReferenceReadOnly( |$)' "$receipt/test-plain.log"
           kubectl --context "$KUBECTL_CONTEXT" get pods -A -o json |
             jq '[.items[] | .status.containerStatuses[]? | {image, imageID}] | unique' > "$receipt/cluster-images.json"
           printf '%s\n' "$SUBSTRATE_REVISION" > "$receipt/substrate-revision"
