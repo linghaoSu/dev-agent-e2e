@@ -186,10 +186,10 @@ index f2a5fe1..d1deb33 100644
  	const addr = ":80"
 diff --git a/internal/e2e/suites/combinedvolumes/read_only_reference_test.go b/internal/e2e/suites/combinedvolumes/read_only_reference_test.go
 new file mode 100644
-index 0000000..f94b257
+index 0000000..9db9e75
 --- /dev/null
 +++ b/internal/e2e/suites/combinedvolumes/read_only_reference_test.go
-@@ -0,0 +1,218 @@
+@@ -0,0 +1,216 @@
 +// Copyright 2026 Google LLC
 +//
 +// Licensed under the Apache License, Version 2.0 (the "License");
@@ -227,6 +227,7 @@ index 0000000..f94b257
 +	"google.golang.org/grpc/status"
 +	"google.golang.org/protobuf/proto"
 +	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
++	"k8s.io/apimachinery/pkg/types"
 +)
 +
 +const referenceMount = "/mnt/ate-reference"
@@ -309,12 +310,9 @@ index 0000000..f94b257
 +		t.Fatal("test actor already has a snapshot; the preparer must run on this cold boot")
 +	}
 +	pools := clients.SubstrateK8s.ApiV1alpha1().WorkerPools(ns.Name)
-+	pool, err := pools.Get(ctx, probeName, metav1.GetOptions{})
-+	if err != nil {
-+		t.Fatal(err)
-+	}
-+	pool.Spec.Replicas = 2
-+	if _, err := pools.Update(ctx, pool, metav1.UpdateOptions{}); err != nil {
++	// Status is reconciled independently. Change only the capacity requested by this fixture.
++	replicas := []byte(`{"spec":{"replicas":2}}`)
++	if _, err := pools.Patch(ctx, probeName, types.MergePatchType, replicas, metav1.PatchOptions{}); err != nil {
 +		t.Fatal(err)
 +	}
 +	if _, err := e2e.ResumeActorAwaitCapacity(t, ctx, clients, &ateapipb.ResumeActorRequest{Actor: ref.ToObjectRef()}); err != nil {
