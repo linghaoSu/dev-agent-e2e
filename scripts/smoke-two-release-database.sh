@@ -65,7 +65,11 @@ startup_category() {
   elif grep -Eq 'P1000|P1001|PrismaClientInitializationError' "$log"; then printf 'database-startup'
   elif grep -Eq 'ECONNREFUSED|EAI_AGAIN|ENETUNREACH' "$log"; then printf 'startup-network'
   elif grep -Eq 'EACCES|EPERM' "$log" ; then printf 'startup-permission'
-  else printf 'unclassified'
+  else
+    printf 'unclassified'
+    # Keep fixed runtime codes and public source coordinates only.
+    grep -Eo 'ERR_[A-Z0-9_]{1,50}|P[0-9]{4}|(TypeError|ReferenceError|SyntaxError|AssertionError)|apps/server/src/[a-zA-Z0-9_./-]+[.]ts:[0-9]+:[0-9]+' "$log" |
+      sort -u | head -20 | tr '\n' ' ' | sed 's/^/ /' || true
   fi
 }
 
