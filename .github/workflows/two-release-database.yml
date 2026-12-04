@@ -1,0 +1,61 @@
+name: Check database compatibility across releases
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/two-release-database.yml'
+      - 'scripts/smoke-two-release-database.sh'
+      - 'scripts/registry.py'
+  workflow_dispatch:
+    inputs:
+      baseline_tag:
+        description: Published baseline release
+        required: true
+        type: string
+      baseline_sha:
+        description: Full source SHA for the baseline release
+        required: true
+        type: string
+      candidate_tag:
+        description: Published candidate release
+        required: true
+        type: string
+      candidate_sha:
+        description: Full source SHA for the candidate release
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  forward-schema:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Resolve the baseline release
+        id: baseline
+        env:
+          RELEASE_TAG: ${{ inputs.baseline_tag || 'v0.0.1' }}
+          SOURCE_SHA: ${{ inputs.baseline_sha || '3147a79ff3ed305a7986f83bb04907072f0cf196' }}
+        run: python3 scripts/registry.py release
+      - name: Resolve the candidate release
+        id: candidate
+        env:
+          RELEASE_TAG: ${{ inputs.candidate_tag || 'v0.0.0-nightly.20261204' }}
+          SOURCE_SHA: ${{ inputs.candidate_sha || 'f6f433b9b5391835d0f01220a201356b039195bd' }}
+        run: python3 scripts/registry.py release
+      - name: Read existing data with both versions on the upgraded schema
+        env:
+          BASELINE_SOURCE_SHA: ${{ steps.baseline.outputs.source_sha }}
+          BASELINE_SERVER_IMAGE: ${{ steps.baseline.outputs.server_image }}
+          BASELINE_RUNNER_IMAGE: ${{ steps.baseline.outputs.runner_image }}
+          BASELINE_POSTGRES_IMAGE: ${{ steps.baseline.outputs.postgres_image }}
+          CANDIDATE_SOURCE_SHA: ${{ steps.candidate.outputs.source_sha }}
+          CANDIDATE_SERVER_IMAGE: ${{ steps.candidate.outputs.server_image }}
+          CANDIDATE_RUNNER_IMAGE: ${{ steps.candidate.outputs.runner_image }}
+        run: bash scripts/smoke-two-release-database.sh
