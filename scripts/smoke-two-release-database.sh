@@ -101,12 +101,16 @@ run_server() {
     const assert = require("node:assert/strict");
     (async () => {
       const response = await fetch("http://127.0.0.1:8787/api/tasks/rollback-smoke-task", { signal: AbortSignal.timeout(5000) });
-      assert.equal(response.status, 200);
+      assert.equal(response.status, 200, "task-http-status=" + response.status);
       const body = await response.json();
-      assert(body.task?.id === "rollback-smoke-task" && body.task?.status === "COMPLETED");
-      assert(body.task?.headSha === "a".repeat(40));
-      assert(body.logs?.some(log => log.message === "synthetic-existing-task-log"));
-    })().catch(error => { console.error("Existing synthetic Task HTTP check failed:", error.code ?? "request"); process.exitCode = 1; });
+      assert(body.task?.id === "rollback-smoke-task" && body.task?.status === "COMPLETED", "task-identity-status-mismatch");
+      assert(body.task?.headSha === "a".repeat(40) && body.task?.project?.pathWithNamespace === "synthetic/project", "task-context-mismatch");
+      assert(body.logs?.some(log => log.stream === "stdout" && log.message.trimEnd() === "synthetic-existing-task-log"), "task-log-mismatch");
+    })().catch(error => {
+      const category = error.code === "ERR_ASSERTION" ? error.message : "request-failed";
+      console.error("Existing synthetic Task HTTP check failed:", category);
+      process.exitCode = 1;
+    });
   '
   printf 'phase=%s health=200 task=200 data-match=true\n' "$role"
   docker rm -f -v "$name" >/dev/null
