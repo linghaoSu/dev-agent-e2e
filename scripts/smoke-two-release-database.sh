@@ -18,6 +18,7 @@ scope="two-release-db-${GITHUB_RUN_ID:?}-${GITHUB_RUN_ATTEMPT:?}"
 db="$scope-db"
 database_url=postgresql://fixture@postgres:5432/fixture
 scratch=$(mktemp -d "${RUNNER_TEMP:?}/two-release.XXXXXX")
+mkdir -m 0700 "$scratch/credentials"
 cleanup() {
   docker rm -f -v "$scope-old-before" "$scope-candidate" "$scope-old-after" "$db" >/dev/null 2>&1 || true
   docker network rm "$scope" >/dev/null 2>&1 || true
@@ -60,6 +61,7 @@ startup_category() {
   # Only allowlisted classifications leave the hosted job.
   if grep -Eq 'spawn git ENOENT|git: (not found|command not found)' "$log"; then printf 'git-unavailable'
   elif grep -Eq 'ERR_MODULE_NOT_FOUND|Cannot find module|Cannot find package' "$log"; then printf 'module-unavailable'
+  elif grep -Eq 'CREDENTIALS_ROOT_HOST' "$log"; then printf 'credential-directory-required'
   elif grep -Eq 'GITLAB_USER_TOKEN_ENCRYPTION_KEY.*(required|must|invalid)' "$log"; then printf 'encryption-key'
   elif grep -Eq '(OAuth is required|OAuth must|GITLAB_OAUTH_CLIENT_ID.*required)' "$log"; then printf 'oauth-required'
   elif grep -Eq 'P1000|P1001|PrismaClientInitializationError' "$log"; then printf 'database-startup'
@@ -79,6 +81,8 @@ run_server() {
   # published port or daemon socket and no real GitLab identity in this fixture.
   docker run -d --name "$name" --network "$scope" -e "DATABASE_URL=$database_url" \
     -e "RUNNER_IMAGE=$runner" -e RUNNER_BACKEND=docker -e PORT=8787 \
+    --mount "type=bind,source=$scratch/credentials,target=/fixture-credentials" \
+    -e CREDENTIALS_ROOT=/fixture-credentials -e "CREDENTIALS_ROOT_HOST=$scratch/credentials" \
     -e GITLAB_URL=http://127.0.0.1:9 -e PUBLIC_BASE_URL=http://127.0.0.1:8787 "$server"
   for ((attempt = 0; attempt < 45; attempt++)); do
     if docker exec "$name" node -e 'fetch("http://127.0.0.1:8787/healthz", {signal: AbortSignal.timeout(1000)}).then(r => { if (r.status !== 200) process.exit(1); }).catch(() => process.exit(1))' >/dev/null 2>&1; then
