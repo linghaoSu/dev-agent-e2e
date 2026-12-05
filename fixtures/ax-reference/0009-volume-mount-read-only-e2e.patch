@@ -1,0 +1,431 @@
+diff --git a/hack/run-readonly-reference-kind.sh b/hack/run-readonly-reference-kind.sh
+new file mode 100755
+index 0000000..9e4f503
+--- /dev/null
++++ b/hack/run-readonly-reference-kind.sh
+@@ -0,0 +1,38 @@
++#!/usr/bin/env bash
++# Copyright 2026 Google LLC
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++set -euo pipefail
++context="${KUBECTL_CONTEXT:?Set KUBECTL_CONTEXT to a disposable kind-ax-reference-* cluster}"
++case "$context" in
++  kind-ax-reference-?*) ;;
++  *) echo "Expected a dedicated kind-ax-reference-* context" >&2; exit 2 ;;
++esac
++endpoint=$(kubectl --context "$context" config view --minify -o jsonpath='{.clusters[0].cluster.server}')
++if [[ ! "$endpoint" =~ ^https://(127\.0\.0\.1|\[::1\]):[0-9]+$ ]]; then
++  echo "The provided Kind endpoint is not loopback" >&2
++  exit 2
++fi
++registry_port="${KIND_REGISTRY_PORT:-5001}"
++if [[ ! "$registry_port" =~ ^[0-9]+$ ]]; then
++  echo "Expected a numeric Kind registry port" >&2
++  exit 2
++fi
++kubectl --context "$context" --request-timeout=5s get --raw=/readyz >/dev/null
++
++cd "$(dirname "$0")/.."
++export NO_DEV_ENV=true
++export KO_DOCKER_REPO="localhost:$registry_port"
++export BUCKET_NAME=ate-snapshots
++exec ./hack/run-e2e.sh ./internal/e2e/suites/combinedvolumes -run '^TestDurableReferenceReadOnly$' -count=1
+diff --git a/internal/e2e/fixtures/probe/main.go b/internal/e2e/fixtures/probe/main.go
+index f2a5fe1..d1deb33 100644
+--- a/internal/e2e/fixtures/probe/main.go
++++ b/internal/e2e/fixtures/probe/main.go
+@@ -25,14 +25,17 @@ import (
+ 	"crypto/tls"
+ 	"crypto/x509"
+ 	"encoding/json"
++	"errors"
+ 	"fmt"
+ 	"io"
+ 	"log"
+ 	"net/http"
+ 	"os"
++	"path/filepath"
+ 	"runtime"
+ 	"strconv"
+ 	"strings"
++	"syscall"
+ 	"time"
+ )
+ 
+@@ -358,7 +361,109 @@ func writeJSON(w http.ResponseWriter, v any) {
+ 	}
+ }
+ 
++const (
++	referenceDir     = "/mnt/ate-reference"
++	referenceOutput  = "/mnt/ate-reference-output"
++	referencePayload = "prepared by a separate container"
++)
++
++func checkReference(w http.ResponseWriter, _ *http.Request) {
++	seed := filepath.Join(referenceDir, "seed.txt")
++	resp := map[string]string{}
++	content, readErr := os.ReadFile(seed)
++	if readErr != nil || string(content) != referencePayload {
++		resp["error"] = fmt.Sprintf("reading prepared reference: %v, content %q", readErr, content)
++		writeJSON(w, resp)
++		return
++	}
++	file, err := os.Stat(seed)
++	if err != nil {
++		resp["error"] = err.Error()
++		writeJSON(w, resp)
++		return
++	}
++	mountinfo, err := os.ReadFile("/proc/self/mountinfo")
++	if err != nil {
++		resp["error"] = err.Error()
++		writeJSON(w, resp)
++		return
++	}
++	fieldsOfMount := func(directory string) []string {
++		for _, line := range strings.Split(string(mountinfo), "\n") {
++			fields := strings.Fields(line)
++			if len(fields) >= 6 && fields[4] == directory {
++				return fields
++			}
++		}
++		return nil
++	}
++	ro, rw := fieldsOfMount(referenceDir), fieldsOfMount(referenceOutput)
++	if len(ro) == 0 || len(rw) == 0 || !strings.HasPrefix(ro[5]+",", "ro,") || !strings.HasPrefix(rw[5]+",", "rw,") {
++		resp["error"] = "expected effective ro reference and rw output mounts"
++		writeJSON(w, resp)
++		return
++	}
++	for _, line := range strings.Split(string(mountinfo), "\n") {
++		f := strings.Fields(line)
++		if len(f) < 6 || f[4] == referenceDir || !strings.HasPrefix(f[5]+",", "rw,") {
++			continue
++		}
++		point := strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, "\\").Replace(f[4])
++		alias, statErr := os.Stat(filepath.Join(point, "seed.txt"))
++		if (ro[2] == f[2] && ro[3] == f[3]) || (statErr == nil && os.SameFile(file, alias)) {
++			resp["error"] = "writable alias of reference volume at " + point
++			writeJSON(w, resp)
++			return
++		}
++	}
++	if _, err := os.Lstat(filepath.Join(referenceOutput, filepath.Base(seed))); !os.IsNotExist(err) {
++		resp["error"] = fmt.Sprintf("reference seed must be absent from output mount: %v", err)
++		writeJSON(w, resp)
++		return
++	}
++	for _, check := range []struct {
++		name string
++		run  func() error
++	}{
++		{"overwrite", func() error { return os.WriteFile(seed, []byte("mutated"), 0o644) }},
++		{"create", func() error { return os.WriteFile(filepath.Join(referenceDir, "unexpected"), []byte("mutated"), 0o644) }},
++		{"rename", func() error { return os.Rename(seed, filepath.Join(referenceDir, "unexpected")) }},
++	} {
++		if err := check.run(); !errors.Is(err, syscall.EROFS) {
++			resp["error"] = fmt.Sprintf("%s expected EROFS, got %v", check.name, err)
++			writeJSON(w, resp)
++			return
++		}
++	}
++	output, err := os.CreateTemp(referenceOutput, "isolation-")
++	if err != nil {
++		resp["error"] = fmt.Sprintf("creating independent output: %v", err)
++		writeJSON(w, resp)
++		return
++	}
++	defer os.Remove(output.Name())
++	_, writeErr := output.WriteString("output")
++	if err := errors.Join(writeErr, output.Close()); err != nil {
++		resp["error"] = fmt.Sprintf("writing independent output: %v", err)
++	} else if actual, err := os.ReadFile(output.Name()); err != nil || string(actual) != "output" {
++		resp["error"] = fmt.Sprintf("reading independent output: %v, content %q", err, actual)
++	} else if _, err := os.Lstat(filepath.Join(referenceDir, filepath.Base(output.Name()))); !os.IsNotExist(err) {
++		resp["error"] = fmt.Sprintf("output marker must be absent from reference mount: %v", err)
++	} else if actual, err := os.ReadFile(seed); err != nil || string(actual) != referencePayload {
++		resp["error"] = fmt.Sprintf("reading ref after rejected writes: %v, content %q", err, actual)
++	} else {
++		resp["proof"] = "read-only-reference-writable-output"
++	}
++	writeJSON(w, resp)
++}
++
+ func main() {
++	if len(os.Args) == 2 && os.Args[1] == "prepare-reference" {
++		if err := os.WriteFile(filepath.Join(referenceDir, "seed.txt"), []byte(referencePayload), 0o644); err != nil {
++			log.Fatalf("preparing read-only reference fixture: %v", err)
++		}
++		return
++	}
+ 	// Hold the identity file open before serving: every snapshot of this actor
+ 	// then contains an open guest handle on a system-info file (see
+ 	// heldIdentity).
+@@ -375,6 +480,9 @@ func main() {
+ 	mux.HandleFunc("/writefile", writefile)
+ 	mux.HandleFunc("/resources", resources)
+ 	mux.HandleFunc("/capabilities", capabilities)
++	if len(os.Args) == 2 && os.Args[1] == "check-reference" {
++		mux.HandleFunc("/reference-check", checkReference)
++	}
+ 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+ 
+ 	const addr = ":80"
+diff --git a/internal/e2e/suites/combinedvolumes/read_only_reference_test.go b/internal/e2e/suites/combinedvolumes/read_only_reference_test.go
+new file mode 100644
+index 0000000..9db9e75
+--- /dev/null
++++ b/internal/e2e/suites/combinedvolumes/read_only_reference_test.go
+@@ -0,0 +1,216 @@
++// Copyright 2026 Google LLC
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package combinedvolumes
++
++import (
++	"context"
++	"encoding/json"
++	"fmt"
++	"net"
++	"net/url"
++	"os/exec"
++	"path/filepath"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/agent-substrate/substrate/internal/ateclient"
++	"github.com/agent-substrate/substrate/internal/ateompath"
++	"github.com/agent-substrate/substrate/internal/e2e"
++	"github.com/agent-substrate/substrate/internal/resources"
++	"github.com/agent-substrate/substrate/pkg/proto/ateapipb"
++	"google.golang.org/grpc/codes"
++	"google.golang.org/grpc/status"
++	"google.golang.org/protobuf/proto"
++	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
++	"k8s.io/apimachinery/pkg/types"
++)
++
++const referenceMount = "/mnt/ate-reference"
++const referenceOutputMount = "/mnt/ate-reference-output"
++
++func TestDurableReferenceReadOnly(t *testing.T) {
++	if !strings.HasPrefix(e2e.KubeContext, "kind-ax-reference-") {
++		t.Skip("requires a disposable local Kind context named kind-ax-reference-*")
++	}
++	kube, err := ateclient.LoadKubeConfig(e2e.KubeConfig, e2e.KubeContext)
++	if err != nil {
++		t.Fatal(err)
++	}
++	endpoint, err := url.Parse(kube.Host)
++	if err != nil || !net.ParseIP(endpoint.Hostname()).IsLoopback() {
++		t.Fatal("read-only reference fixture requires a loopback Kind endpoint")
++	}
++	env, err := e2e.CheckEnv("BUCKET_NAME")
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
++	defer cancel()
++	clients := e2e.GetClients()
++	ns := e2e.CreateNamespace(t)
++	probeAtespace, _ := e2e.DeployProbe(t, env["BUCKET_NAME"], "reference")
++	src := e2e.SubstrateFixture{
++		Atespace: probeAtespace, Name: probeName, PoolNamespace: probeAtespace, PoolName: probeName,
++		DeployWith: "the read-only reference suite's own DeployProbe",
++	}
++	tmpl := e2e.CreateSubstrateTemplateFrom(ctx, t, clients, ns.Name, src, e2e.SubstrateTemplateOptions{
++		Atespace: atespace, Name: "ref-" + ns.Name, PoolName: probeName, PoolReplicas: 0, ColdOnly: true,
++		Labels:          map[string]string{"combinedvolumes": ns.Name},
++		SnapshotsConfig: &ateapipb.SnapshotsConfig{StorageLocation: fmt.Sprintf("gs://%s/%s/", env["BUCKET_NAME"], ns.Name)},
++		Modify: func(tmpl *ateapipb.ActorTemplate) {
++			if tmpl.GetSandboxConfig().GetSandboxClass() != ateapipb.SandboxClass_SANDBOX_CLASS_GVISOR {
++				t.Fatal("the read-only durable-dir fixture requires gVisor")
++			}
++			probe := tmpl.Containers[0]
++			probe.Args = []string{"check-reference"}
++			probe.VolumeMounts = append(probe.VolumeMounts,
++				&ateapipb.VolumeMount{Name: "reference", MountPath: referenceMount, ReadOnly: true},
++				&ateapipb.VolumeMount{Name: "output", MountPath: referenceOutputMount})
++			tmpl.Containers = append([]*ateapipb.Container{{
++				Name: "prepare", Image: probe.GetImage(), Command: probe.GetCommand(), Args: []string{"prepare-reference"},
++				VolumeMounts: []*ateapipb.VolumeMount{{Name: "reference", MountPath: referenceMount}},
++			}}, tmpl.Containers...)
++			tmpl.Volumes = append(tmpl.Volumes,
++				&ateapipb.Volume{Name: "reference", DurableDir: &ateapipb.DurableDirVolumeSource{}},
++				&ateapipb.Volume{Name: "output", DurableDir: &ateapipb.DurableDirVolumeSource{}})
++		},
++	})
++	bad := proto.CloneOf(tmpl)
++	bad.Metadata = &ateapipb.ResourceMetadata{Atespace: atespace, Name: "alias-" + ns.Name}
++	bad.Status = nil
++	bad.Containers[1].VolumeMounts = append(bad.Containers[1].VolumeMounts,
++		&ateapipb.VolumeMount{Name: "reference", MountPath: "/mnt/writable-alias"})
++	if _, err := clients.SubstrateAPI.CreateActorTemplate(ctx, &ateapipb.CreateActorTemplateRequest{ActorTemplate: bad}); status.Code(err) != codes.InvalidArgument ||
++		!strings.Contains(status.Convert(err).Message(), "also mounts this volume writable") {
++		t.Fatalf("expected writable alias refusal, got %v", err)
++	}
++
++	ref := resources.ActorRef{Atespace: atespace, Name: "ref-" + ns.Name}
++	actor, err := clients.SubstrateAPI.CreateActor(ctx, &ateapipb.CreateActorRequest{Actor: &ateapipb.Actor{
++		Metadata: &ateapipb.ResourceMetadata{Atespace: ref.Atespace, Name: ref.Name}, ActorTemplate: e2e.TemplateRef(tmpl),
++	}})
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() {
++		cleanup, stop := context.WithTimeout(context.Background(), time.Minute)
++		defer stop()
++		_, _ = clients.SubstrateAPI.SuspendActor(cleanup, &ateapipb.SuspendActorRequest{Actor: ref.ToObjectRef()})
++		if _, err := clients.SubstrateAPI.DeleteActor(cleanup, &ateapipb.DeleteActorRequest{Actor: ref.ToObjectRef()}); err != nil {
++			t.Errorf("delete synthetic reference actor: %v", err)
++		}
++	})
++	if actor.GetStatus().GetExternalSnapshot() != nil {
++		t.Fatal("test actor already has a snapshot; the preparer must run on this cold boot")
++	}
++	pools := clients.SubstrateK8s.ApiV1alpha1().WorkerPools(ns.Name)
++	// Status is reconciled independently. Change only the capacity requested by this fixture.
++	replicas := []byte(`{"spec":{"replicas":2}}`)
++	if _, err := pools.Patch(ctx, probeName, types.MergePatchType, replicas, metav1.PatchOptions{}); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := e2e.ResumeActorAwaitCapacity(t, ctx, clients, &ateapipb.ResumeActorRequest{Actor: ref.ToObjectRef()}); err != nil {
++		t.Fatal(err)
++	}
++	running, err := clients.SubstrateAPI.GetActor(ctx, &ateapipb.GetActorRequest{Actor: ref.ToObjectRef()})
++	if err != nil || running.GetMetadata().GetUid() != actor.GetMetadata().GetUid() || running.GetStatus().GetExternalSnapshot() != nil {
++		t.Fatalf("expected original cold-booted actor, got lookup error %v", err)
++	}
++	waitForStoppedPreparer(ctx, t, clients, tmpl, running, ns.Name)
++	router, err := e2e.NewRouterClient(ctx)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer router.Close()
++	if got := probeJSON(ctx, t, router, ref, "/reference-check"); got["proof"] != "read-only-reference-writable-output" {
++		t.Fatalf("gVisor reference isolation: %v", got)
++	}
++}
++
++func waitForStoppedPreparer(ctx context.Context, t *testing.T, clients *e2e.Clients, tmpl *ateapipb.ActorTemplate, actor *ateapipb.Actor, namespace string) {
++	t.Helper()
++	placement := actor.GetStatus().GetWorkerAssignment()
++	if placement.GetWorkerNamespace() != namespace || placement.GetWorkerPool() != probeName {
++		t.Fatal("actor assigned outside the test's dedicated worker pool")
++	}
++	pod, err := clients.K8s.CoreV1().Pods(namespace).Get(ctx, placement.GetWorkerPod(), metav1.GetOptions{})
++	if err != nil || string(pod.UID) != placement.GetWorkerPodUid() || pod.Spec.NodeName != placement.GetNodeName() {
++		t.Fatalf("cannot confirm synthetic actor's worker identity: %v", err)
++	}
++	node, err := clients.K8s.CoreV1().Nodes().Get(ctx, pod.Spec.NodeName, metav1.GetOptions{})
++	if err != nil {
++		t.Fatal(err)
++	}
++	cfg, err := clients.SubstrateK8s.ApiV1alpha1().SandboxConfigs().Get(ctx, tmpl.GetSandboxConfig().GetConfigName(), metav1.GetOptions{})
++	if err != nil {
++		t.Fatal(err)
++	}
++	asset := cfg.Spec.Assets[node.Status.NodeInfo.Architecture]["gvisor"]
++	if asset.SHA256 == "" {
++		t.Fatal("test worker has no pinned multi-file gVisor release")
++	}
++	actorUID := actor.GetMetadata().GetUid()
++	runsc := filepath.Join(ateompath.GVisorReleaseDir(asset.SHA256), "runsc")
++	args := []string{"--context", e2e.KubeContext}
++	if e2e.KubeConfig != "" {
++		args = append(args, "--kubeconfig", e2e.KubeConfig)
++	}
++	args = append(args, "-n", namespace, "exec", pod.Name, "-c", "ateom", "--", runsc,
++		"--root", ateompath.RunSCStateDir(actorUID))
++	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
++	defer cancel()
++	bundle := ateompath.OCIBundlePath(actorUID, "prepare")
++	readState := func() string {
++		raw, err := exec.CommandContext(ctx, "kubectl", append(args, "state", "prepare")...).Output()
++		if err != nil {
++			t.Fatalf("querying runsc preparer state in isolated worker: %v", err)
++		}
++		var state struct {
++			ID     string
++			Status string
++			Bundle string
++		}
++		if err := json.Unmarshal(raw, &state); err != nil || state.ID != "prepare" || state.Bundle != bundle {
++			t.Fatalf("cannot confirm preparer's OCI bundle: %v (%s)", err, raw)
++		}
++		return state.Status
++	}
++	readState()
++	raw, err := exec.CommandContext(ctx, "kubectl", append(args, "wait", "prepare")...).Output()
++	if err != nil {
++		t.Fatalf("waiting for the isolated preparer to exit: %v", err)
++	}
++	var waited struct {
++		ID         string `json:"id"`
++		ExitStatus *int   `json:"exitStatus"`
++	}
++	if err := json.Unmarshal(raw, &waited); err != nil || waited.ID != "prepare" || waited.ExitStatus == nil || *waited.ExitStatus != 0 {
++		t.Fatalf("expected a successful exit receipt for prepare: %v (%s)", err, raw)
++	}
++	if state := readState(); state != "stopped" {
++		t.Fatalf("preparer exit was acknowledged but its state was %q", state)
++	}
++	currentPod, err := clients.K8s.CoreV1().Pods(namespace).Get(ctx, pod.Name, metav1.GetOptions{})
++	if err != nil || currentPod.UID != pod.UID || currentPod.Spec.NodeName != pod.Spec.NodeName {
++		t.Fatalf("synthetic actor's worker changed while waiting for prepare: %v", err)
++	}
++	ref := resources.ActorRef{Atespace: actor.GetMetadata().GetAtespace(), Name: actor.GetMetadata().GetName()}
++	current, err := clients.SubstrateAPI.GetActor(ctx, &ateapipb.GetActorRequest{Actor: ref.ToObjectRef()})
++	if err != nil || current.GetMetadata().GetUid() != actorUID || !proto.Equal(current.GetStatus().GetWorkerAssignment(), placement) {
++		t.Fatalf("synthetic actor's placement changed while waiting for prepare: %v", err)
++	}
++}
+diff --git a/internal/e2e/template.go b/internal/e2e/template.go
+index f161989..085e6db 100644
+--- a/internal/e2e/template.go
++++ b/internal/e2e/template.go
+@@ -49,6 +49,8 @@ type SubstrateTemplateOptions struct {
+ 	SnapshotsConfig *ateapipb.SnapshotsConfig
+ 	// Modify, when set, edits the template before it is created.
+ 	Modify func(*ateapipb.ActorTemplate)
++	// ColdOnly returns a template before a zero-size worker pool can build its golden snapshot.
++	ColdOnly bool
+ }
+ 
+ // CreateSubstrateCounterTemplate creates a per-test WorkerPool CRD plus a
+@@ -137,6 +139,9 @@ func CreateSubstrateTemplateFrom(ctx context.Context, t *testing.T, clients *Cli
+ 		}
+ 	})
+ 
++	if opts.ColdOnly {
++		return created
++	}
+ 	// The timeout budgets for the micro-VM golden (a CH cold boot plus
+ 	// checkpoint on nested KVM) being slower than the gVisor one.
+ 	t.Logf("Waiting for ActorTemplate %s/%s golden snapshot...", opts.Atespace, opts.Name)
