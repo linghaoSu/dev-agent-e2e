@@ -49,7 +49,7 @@ jobs:
           RELEASE_TAG: ${{ inputs.candidate_tag || 'v0.0.0-nightly.20261204' }}
           SOURCE_SHA: ${{ inputs.candidate_sha || 'f6f433b9b5391835d0f01220a201356b039195bd' }}
         run: python3 scripts/registry.py release
-      - name: Read existing data with both versions on the upgraded schema
+      - name: Read existing data before upgrade, after upgrade and after rollback
         env:
           BASELINE_SOURCE_SHA: ${{ steps.baseline.outputs.source_sha }}
           BASELINE_SERVER_IMAGE: ${{ steps.baseline.outputs.server_image }}
