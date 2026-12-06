@@ -133,7 +133,11 @@ migrate "$CANDIDATE_SERVER_IMAGE"
 snapshot_migrations > "$scratch/candidate"
 comm -23 "$scratch/baseline" "$scratch/candidate" > "$scratch/removed"
 comm -13 "$scratch/baseline" "$scratch/candidate" > "$scratch/added"
-[[ ! -s "$scratch/removed" && -s "$scratch/added" ]]
+if [[ -s "$scratch/removed" ]]; then
+  echo 'Candidate changed or removed an applied migration' >&2
+  exit 1
+fi
+# An application-only release can legitimately use the baseline schema.
 printf 'baseline-migrations=%s new=%s\n' "$(wc -l < "$scratch/baseline" | tr -d ' ')" "$(wc -l < "$scratch/added" | tr -d ' ')"
 cut -f1 "$scratch/added"
 run_server candidate "$CANDIDATE_SERVER_IMAGE" "$CANDIDATE_RUNNER_IMAGE"
